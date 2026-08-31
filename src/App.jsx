@@ -560,9 +560,25 @@ function buildLocalMeaningQuiz(words, count, today) {
   });
 }
 
+function buildSpellingQuiz(words, count, today) {
+  return weightedSample(words.filter((w) => w.word), count, today).map((w) => ({ id: w.id, word: w.word, meaning: w.meaning, answer: w.word, mode: "spelling" }));
+}
+
+function getSpellingDiff(expected, actual) {
+  const max = Math.max(expected.length, actual.length);
+  const inputParts = []; const missing = []; const extra = [];
+  for (let i = 0; i < max; i++) {
+    const e = expected[i]; const a = actual[i];
+    if (a === undefined) { if (e !== undefined) missing.push(e); }
+    else if (e === undefined) { extra.push(a); inputParts.push({ char: a, wrong: true }); }
+    else inputParts.push({ char: a, wrong: a !== e });
+  }
+  return { inputParts, missing, extra };
+}
+
 function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
   const [phase, setPhase] = useState("setup");
-  const [quizMode, setQuizMode] = useState("meaning"); // meaning | context
+  const [quizMode, setQuizMode] = useState("meaning"); // meaning | context | spelling
   const [meaningDirection, setMeaningDirection] = useState("ja-en"); // ja-en | en-ja
   const [source, setSource] = useState("all"); // all | wrong
   const [count, setCount] = useState(5);
@@ -574,6 +590,8 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
   const [error, setError] = useState("");
   const [showAppeared, setShowAppeared] = useState(false);
   const [removedIds, setRemovedIds] = useState(() => new Set());
+  const [spellingInput, setSpellingInput] = useState("");
+  const [spellingResult, setSpellingResult] = useState(null);
 
   const pool = useMemo(() => (source === "wrong" ? words.filter((w) => (w.wrongCount || 0) > 0) : words), [words, source]);
 
@@ -591,10 +609,14 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
     setError("");
     setPhase("loading");
     setRemovedIds(new Set());
+    setSpellingInput("");
+    setSpellingResult(null);
     const today = todayStr();
     try {
       let qs;
-      if (quizMode === "meaning" && meaningDirection === "ja-en") {
+      if (quizMode === "spelling") {
+        qs = buildSpellingQuiz(pool, count, today);
+      } else if (quizMode === "meaning" && meaningDirection === "ja-en") {
         const eligible = pool.filter((w) => w.word && w.meaning);
         const targets = weightedSample(eligible, count, today);
         qs = [];
@@ -639,7 +661,7 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
             await onCacheContextQuestion(w.id, data);
           }
           const choices = shuffle([w.word, ...cq.distractors]);
-          qs.push({ id: w.id, word: w.word, answer: w.word, sentence: cq.sentence, choices, mode: "context" });
+          qs.push({ id: w.id, word: w.word, meaning: w.meaning, answer: w.word, sentence: cq.sentence, choices, mode: "context" });
         }
       }
       setQuestions(qs);
@@ -669,6 +691,7 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
           options={[
             { value: "meaning", label: "意味クイズ" },
             { value: "context", label: "穴埋めクイズ" },
+            { value: "spelling", label: "スペルクイズ" },
           ]}
           value={quizMode}
           onChange={setQuizMode}
@@ -830,19 +853,51 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
 
   const q = questions[qIdx];
 
+  const submitSpelling = () => {
+    if (spellingResult || !spellingInput.trim()) return;
+    const actual = spellingInput.trim();
+    const correct = normWord(actual) === normWord(q.answer);
+    const diff = getSpellingDiff(q.answer, actual.toLowerCase());
+    setSpellingResult({ correct, diff });
+    if (correct) setScore((s) => s + 1); else setWrongList((l) => [...l, q]);
+    onAnswer(q.id, correct);
+  };
+
+  const nextSpelling = () => {
+    setSpellingInput(""); setSpellingResult(null);
+    if (qIdx + 1 < questions.length) setQIdx((i) => i + 1); else setPhase("done");
+  };
+
+  if (q.mode === "spelling") {
+    const diff = spellingResult?.diff;
+    return (
+      <div>
+        <div className="flex items-center justify-between mb-4"><LcdCounter value={qIdx + 1} digits={2} label={`/ ${questions.length}`} /><LcdCounter value={score} digits={2} label="正解" /></div>
+        <Card className="p-6 mb-4 text-center"><p className="text-xs mb-2" style={{ color: C.textMuted }}>この意味の英単語を入力してね</p><p className="text-xl font-bold leading-relaxed" style={{ color: C.text }}>{q.meaning}</p></Card>
+        {!spellingResult ? (
+          <form onSubmit={(e) => { e.preventDefault(); submitSpelling(); }}><input autoFocus value={spellingInput} onChange={(e) => setSpellingInput(e.target.value)} placeholder="英単語を入力" className="w-full px-4 py-3 rounded-xl border text-base outline-none mb-3" style={{ background: C.surface, borderColor: C.border, color: C.text }} /><button type="submit" disabled={!spellingInput.trim()} className="w-full py-3 rounded-xl text-sm font-semibold disabled:opacity-40" style={{ background: C.blue, color: "#FFFFFF" }}>判定する</button></form>
+        ) : (
+          <div className="p-4 rounded-xl" style={{ background: spellingResult.correct ? C.blueDim : C.redDim, border: `1px solid ${spellingResult.correct ? C.blue : C.red}55` }}><p className="text-sm font-bold mb-2" style={{ color: spellingResult.correct ? C.blue : C.red }}>{spellingResult.correct ? "正解！" : "スペルミス"}</p>{!spellingResult.correct && <><p className="text-sm mb-1" style={{ color: C.text }}>あなたの入力：{diff.inputParts.map((p, i) => <span key={i} style={{ color: p.wrong ? C.red : C.text, textDecoration: p.wrong ? "underline" : "none", fontWeight: p.wrong ? 700 : 400 }}>{p.char}</span>)}{diff.missing.length > 0 && <span style={{ color: C.red, fontWeight: 700 }}>（足りない：{diff.missing.join("")}）</span>}</p>{diff.extra.length > 0 && <p className="text-xs mb-1" style={{ color: C.red }}>余分な文字：{diff.extra.join("")}</p></>}<p className="text-sm" style={{ color: C.text }}>正しいスペル：<strong>{q.answer}</strong></p><p className="text-sm mt-1" style={{ color: C.textMuted }}>意味：{q.meaning}</p><div className="mt-1"><SpeakButton word={q.word} size={15} /></div><button onClick={nextSpelling} className="w-full mt-3 py-2.5 rounded-xl text-sm font-semibold" style={{ background: C.blue, color: "#FFFFFF" }}>Next</button></div>
+        )}
+      </div>
+    );
+  }
+
   const choose = (choice) => {
     if (selected) return;
     setSelected(choice);
     const correct = choice === q.answer;
-    if (correct) setScore((s) => s + 1);
-    else setWrongList((l) => [...l, q]);
+    if (correct) {
+      setScore((s) => s + 1);
+      setTimeout(() => {
+        setSelected(null);
+        if (qIdx + 1 < questions.length) setQIdx((i) => i + 1);
+        else setPhase("done");
+      }, 900);
+    } else {
+      setWrongList((l) => [...l, q]);
+    }
     onAnswer(q.id, correct);
-    const delay = correct ? 900 : 2000;
-    setTimeout(() => {
-      setSelected(null);
-      if (qIdx + 1 < questions.length) setQIdx((i) => i + 1);
-      else setPhase("done");
-    }, delay);
   };
 
   return (
@@ -909,6 +964,15 @@ function Quiz({ words, onRemoveWord, onAnswer, onCacheContextQuestion }) {
           );
         })}
       </div>
+      {selected && selected !== q.answer && (
+        <div className="mt-4 p-4 rounded-xl" style={{ background: C.redDim, border: `1px solid ${C.red}55` }}>
+          <p className="text-sm font-bold mb-1" style={{ color: C.red }}>不正解</p>
+          <p className="text-sm" style={{ color: C.text }}>正解：{q.mode === "meaning" ? `${q.word}（${q.answer}）` : q.answer}</p>
+          {q.meaning && q.mode !== "meaning" && <p className="text-sm mt-1" style={{ color: C.textMuted }}>意味：{q.meaning}</p>}
+          {q.word && <div className="mt-1"><SpeakButton word={q.word} size={15} /></div>}
+          <button onClick={() => { setSelected(null); if (qIdx + 1 < questions.length) setQIdx((i) => i + 1); else setPhase("done"); }} className="w-full mt-3 py-2.5 rounded-xl text-sm font-semibold" style={{ background: C.blue, color: "#FFFFFF" }}>Next</button>
+        </div>
+      )}
     </div>
   );
 }
