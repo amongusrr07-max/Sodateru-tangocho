@@ -459,96 +459,54 @@ function MiniToggle({ options, value, onChange }) {
 
 /* ---------------- Flashcards ---------------- */
 
-function Flashcards({ words }) {
+function Flashcards({ words, onAnswer }) {
   const [order, setOrder] = useState(() => shuffle(words.map((w) => w.id)));
   const [idx, setIdx] = useState(0);
-  const [flipped, setFlipped] = useState(false);
-
+  const [revealed, setRevealed] = useState(false);
+  const [rating, setRating] = useState(null);
   useEffect(() => {
     setOrder(shuffle(words.map((w) => w.id)));
     setIdx(0);
-    setFlipped(false);
+    setRevealed(false);
+    setRating(null);
   }, [words.length]);
-
   const byId = useMemo(() => Object.fromEntries(words.map((w) => [w.id, w])), [words]);
   if (words.length === 0) return null;
   const current = byId[order[idx]];
-
+  if (!current) return null;
   const go = (dir) => {
-    setFlipped(false);
+    setRevealed(false);
+    setRating(null);
     setIdx((prev) => (prev + dir + order.length) % order.length);
   };
-
+  const rate = (remembered) => {
+    if (rating) return;
+    setRating(remembered ? "remembered" : "forgotten");
+    setRevealed(true);
+    onAnswer?.(current.id, remembered);
+  };
   const reshuffle = () => {
     setOrder(shuffle(words.map((w) => w.id)));
     setIdx(0);
-    setFlipped(false);
+    setRevealed(false);
+    setRating(null);
   };
-
   return (
     <div>
       <div className="flex items-center justify-between mb-4">
-        <LcdCounter value={idx + 1} digits={2} label={`/ ${order.length}`} />
-        <button onClick={reshuffle} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.blue }}>
-          <RefreshCw size={12} /> シャッフル
-        </button>
+        <LcdCounter value={idx + 1} digits={2} label={"/ " + order.length} />
+        <button onClick={reshuffle} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.blue }}><RefreshCw size={12} /> シャッフル</button>
       </div>
-
-      <div className="relative">
-        <button onClick={() => setFlipped((f) => !f)} className="w-full mb-4" style={{ perspective: "1200px" }}>
-          <div
-            className="relative w-full h-56 transition-transform duration-500"
-            style={{ transformStyle: "preserve-3d", transform: flipped ? "rotateY(180deg)" : "rotateY(0deg)" }}
-          >
-            <div
-              className="absolute inset-0 rounded-2xl flex items-center justify-center px-6 border"
-              style={{ backfaceVisibility: "hidden", background: C.surfaceRaised, borderColor: C.border }}
-            >
-              <p className="text-3xl font-bold text-center" style={{ color: C.text, fontFamily: "'Inter', sans-serif" }}>
-                {current.word}
-              </p>
-            </div>
-            <div
-              className="absolute inset-0 rounded-2xl flex items-center justify-center px-6 border"
-              style={{ backfaceVisibility: "hidden", transform: "rotateY(180deg)", background: C.blue, borderColor: C.blue }}
-            >
-              <p className="text-xl font-bold text-center" style={{ color: "#FFFFFF" }}>
-                {current.meaning || "（意味なし）"}
-              </p>
-            </div>
-          </div>
-        </button>
-        {!flipped && (
-          <div className="absolute top-3 right-3">
-            <SpeakButton word={current.word} size={17} style={{ background: C.bg, border: `1px solid ${C.border}` }} />
-          </div>
-        )}
+      <div className="relative rounded-2xl border min-h-[270px] px-5 py-8 flex flex-col items-center justify-center text-center" style={{ background: C.surfaceRaised, borderColor: C.border }}>
+        <div className="absolute top-3 right-3"><SpeakButton word={current.word} size={17} style={{ background: C.bg, border: "1px solid " + C.border }} /></div>
+        <p className="text-3xl font-bold" style={{ color: C.text, fontFamily: "'Inter', sans-serif" }}>{current.word}</p>
+        {revealed && <div className="mt-7 pt-5 w-full border-t" style={{ borderColor: C.border }}><p className="text-xl font-bold" style={{ color: C.blue }}>{current.meaning || "（意味なし）"}</p><p className="mt-2 text-xs" style={{ color: rating === "remembered" ? C.blue : C.red }}>{rating === "remembered" ? "覚えたとして記録したよ" : "復習が必要として記録したよ"}</p></div>}
       </div>
-      <p className="text-center text-xs mb-4" style={{ color: C.textMuted }}>
-        タップでめくる
-      </p>
-
-      <div className="flex gap-2">
-        <button
-          onClick={() => go(-1)}
-          className="flex-1 flex items-center justify-center gap-1 py-2.5 rounded-xl border text-sm font-medium"
-          style={{ borderColor: C.border, color: C.text }}
-        >
-          <ChevronLeft size={16} /> 前
-        </button>
-        <button
-          onClick={() => go(1)}
-          className="flex-1 flex items-center justify-center gap-1 py-2.5 rounded-xl border text-sm font-medium"
-          style={{ borderColor: C.border, color: C.text }}
-        >
-          次 <ChevronRight size={16} />
-        </button>
-      </div>
+      {!revealed ? <><p className="text-center text-xs mt-3 mb-3" style={{ color: C.textMuted }}>意味を思い出してから押してね</p><div className="flex gap-3"><button onClick={() => rate(false)} className="flex-1 py-3.5 rounded-xl text-sm font-bold border" style={{ background: C.redDim, borderColor: C.red, color: C.red }}>覚えてない</button><button onClick={() => rate(true)} className="flex-1 py-3.5 rounded-xl text-sm font-bold border" style={{ background: "#30D15822", borderColor: "#30D158", color: "#30D158" }}>覚えた</button></div></> : <button onClick={() => go(1)} className="w-full mt-4 flex items-center justify-center gap-1 py-3 rounded-xl text-sm font-bold" style={{ background: C.blue, color: "#FFFFFF" }}>次のカード <ChevronRight size={16} /></button>}
+      <button onClick={() => go(-1)} className="mx-auto mt-3 flex items-center gap-1 text-xs font-medium" style={{ color: C.textMuted }}><ChevronLeft size={14} /> 前のカード</button>
     </div>
   );
-}
-
-/* ---------------- Quiz ---------------- */
+}/* ---------------- Quiz ---------------- */
 
 function buildLocalMeaningQuiz(words, count, today) {
   const pool = weightedSample(words, count, today);
@@ -1600,7 +1558,7 @@ export default function EikenTangocho() {
 
         {view === "flashcards" && savedWords.length > 0 && (
           <Card className="p-5 mb-6">
-            <Flashcards words={savedWords} />
+            <Flashcards words={savedWords} onAnswer={registerAnswer} />
           </Card>
         )}
 
