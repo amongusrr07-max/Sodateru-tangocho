@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { createEmptyCard, fsrs, Rating as FsrsRating, State as FsrsState } from "ts-fsrs";
 import {
   Camera,
   Pencil,
@@ -13,7 +14,6 @@ import {
   Layers,
   ListChecks,
   ChevronLeft,
-  ChevronRight,
   RefreshCw,
   Plus,
   ClipboardCopy,
@@ -126,6 +126,68 @@ function shuffle(arr) {
 function normWord(w) {
   return (w || "").trim().toLowerCase();
 }
+
+const fsrsScheduler = fsrs({ enable_fuzz: false });
+
+function serializeFsrsCard(card) {
+  return {
+    ...card,
+    due: new Date(card.due).toISOString(),
+    last_review: card.last_review ? new Date(card.last_review).toISOString() : null,
+  };
+}
+
+function deserializeFsrsCard(saved, fallbackTime) {
+  if (!saved) return createEmptyCard(new Date(fallbackTime || Date.now()));
+  return {
+    ...saved,
+    due: new Date(saved.due),
+    last_review: saved.last_review ? new Date(saved.last_review) : undefined,
+    state: typeof saved.state === "string" ? FsrsState[saved.state] ?? FsrsState.New : saved.state,
+  };
+}
+
+function fsrsCardForWord(word) {
+  return deserializeFsrsCard(word.fsrsCard, word.savedAt || Date.now());
+}
+
+function formatReviewInterval(due, now = new Date()) {
+  const minutes = Math.max(1, Math.ceil((new Date(due).getTime() - now.getTime()) / 60000));
+  if (minutes < 60) return `${minutes}分後`;
+  const hours = Math.ceil(minutes / 60);
+  if (hours < 24) return `${hours}時間後`;
+  return `${Math.ceil(hours / 24)}日後`;
+}
+
+function reviewPreview(word, now = new Date()) {
+  const preview = fsrsScheduler.repeat(fsrsCardForWord(word), now);
+  return {
+    again: formatReviewInterval(preview[FsrsRating.Again].card.due, now),
+    good: formatReviewInterval(preview[FsrsRating.Good].card.due, now),
+  };
+}
+
+function reviewDueTime(word) {
+  if (!word.fsrsCard?.due) return null;
+  const due = new Date(word.fsrsCard.due).getTime();
+  return Number.isFinite(due) ? due : null;
+}
+
+const REVIEW_STATE_FIELDS = ["fsrsCard", "reviewHistory", "wrongCount", "dailyDate", "dailyAnswerCount", "lastAnsweredDate"];
+
+function captureReviewState(word) {
+  return Object.fromEntries(
+    REVIEW_STATE_FIELDS.map((field) => [
+      field,
+      field === "reviewHistory" && word[field] ? [...word[field]] : word[field],
+    ])
+  );
+}
+
+function restoreReviewState(word, snapshot) {
+  return { ...word, ...snapshot };
+}
+
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
@@ -459,51 +521,123 @@ function MiniToggle({ options, value, onChange }) {
 
 /* ---------------- Flashcards ---------------- */
 
-function Flashcards({ words, onAnswer }) {
+function Flashcards({ words, onAnswer, overdueCount, todayCount, onUndo, canUndo, undoWordId }) {
   const [order, setOrder] = useState(() => shuffle(words.map((w) => w.id)));
   const [idx, setIdx] = useState(0);
   const [revealed, setRevealed] = useState(false);
-  const [rating, setRating] = useState(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+  const ratingLock = useRef(false);
+  const lastRatedWordId = useRef(null);
+
   useEffect(() => {
     setOrder(shuffle(words.map((w) => w.id)));
     setIdx(0);
     setRevealed(false);
-    setRating(null);
+    setSubmitting(false);
+    ratingLock.current = false;
+    lastRatedWordId.current = null;
   }, [words.length]);
+
   const byId = useMemo(() => Object.fromEntries(words.map((w) => [w.id, w])), [words]);
   if (words.length === 0) return null;
   const current = byId[order[idx]];
   if (!current) return null;
+
+  const previews = reviewPreview(current, now);
+
   const go = (dir) => {
     setRevealed(false);
-    setRating(null);
+    setSubmitting(false);
+    ratingLock.current = false;
     setIdx((prev) => (prev + dir + order.length) % order.length);
   };
-  const rate = (remembered) => {
-    if (rating) return;
-    setRating(remembered ? "remembered" : "forgotten");
+
+  const reveal = () => {
+    if (ratingLock.current && current.id === lastRatedWordId.current) return;
+    ratingLock.current = false;
+    setNow(new Date());
     setRevealed(true);
-    onAnswer?.(current.id, remembered);
   };
+
+  const rate = (grade) => {
+    if (!revealed || ratingLock.current) return;
+    ratingLock.current = true;
+    setSubmitting(true);
+    lastRatedWordId.current = current.id;
+    onAnswer?.(current.id, grade);
+    setRevealed(false);
+    setSubmitting(false);
+    setIdx((prev) => (prev + 1) % order.length);
+  };
+
+  const undo = () => {
+    const wordId = undoWordId || lastRatedWordId.current;
+    if (!canUndo || !wordId) return;
+    const previousIndex = order.indexOf(wordId);
+    onUndo?.();
+    setIdx(previousIndex >= 0 ? previousIndex : 0);
+    setRevealed(false);
+    setSubmitting(false);
+    ratingLock.current = false;
+    lastRatedWordId.current = null;
+  };
+
   const reshuffle = () => {
     setOrder(shuffle(words.map((w) => w.id)));
     setIdx(0);
     setRevealed(false);
-    setRating(null);
+    setSubmitting(false);
+    ratingLock.current = false;
   };
+
   return (
     <div>
       <div className="flex items-center justify-between mb-4">
-        <LcdCounter value={idx + 1} digits={2} label={"/ " + order.length} />
-        <button onClick={reshuffle} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.blue }}><RefreshCw size={12} /> シャッフル</button>
+        <LcdCounter value={idx + 1} digits={2} label={`/ ${order.length}`} />
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-semibold" style={{ color: C.red }}>{overdueCount}</span>
+          <span className="text-[11px] font-semibold" style={{ color: "#30D158" }}>{todayCount}</span>
+          <button onClick={reshuffle} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.blue }}>
+            <RefreshCw size={12} /> シャッフル
+          </button>
+        </div>
       </div>
+
       <div className="relative rounded-2xl border min-h-[270px] px-5 py-8 flex flex-col items-center justify-center text-center" style={{ background: C.surfaceRaised, borderColor: C.border }}>
-        <div className="absolute top-3 right-3"><SpeakButton word={current.word} size={17} style={{ background: C.bg, border: "1px solid " + C.border }} /></div>
+        <div className="absolute top-3 right-3">
+          <SpeakButton word={current.word} size={17} style={{ background: C.bg, border: `1px solid ${C.border}` }} />
+        </div>
         <p className="text-3xl font-bold" style={{ color: C.text, fontFamily: "'Inter', sans-serif" }}>{current.word}</p>
-        {revealed && <div className="mt-7 pt-5 w-full border-t" style={{ borderColor: C.border }}><p className="text-xl font-bold" style={{ color: C.blue }}>{current.meaning || "（意味なし）"}</p><p className="mt-2 text-xs" style={{ color: rating === "remembered" ? C.blue : C.red }}>{rating === "remembered" ? "覚えたとして記録したよ" : "復習が必要として記録したよ"}</p></div>}
+        {revealed && (
+          <div className="mt-7 pt-5 w-full border-t" style={{ borderColor: C.border }}>
+            <p className="text-xl font-bold" style={{ color: C.blue }}>{current.meaning || "（意味なし）"}</p>
+          </div>
+        )}
       </div>
-      {!revealed ? <><p className="text-center text-xs mt-3 mb-3" style={{ color: C.textMuted }}>意味を思い出してから押してね</p><div className="flex gap-3"><button onClick={() => rate(false)} className="flex-1 py-3.5 rounded-xl text-sm font-bold border" style={{ background: C.redDim, borderColor: C.red, color: C.red }}>覚えてない</button><button onClick={() => rate(true)} className="flex-1 py-3.5 rounded-xl text-sm font-bold border" style={{ background: "#30D15822", borderColor: "#30D158", color: "#30D158" }}>覚えた</button></div></> : <button onClick={() => go(1)} className="w-full mt-4 flex items-center justify-center gap-1 py-3 rounded-xl text-sm font-bold" style={{ background: C.blue, color: "#FFFFFF" }}>次のカード <ChevronRight size={16} /></button>}
-      <button onClick={() => go(-1)} className="mx-auto mt-3 flex items-center gap-1 text-xs font-medium" style={{ color: C.textMuted }}><ChevronLeft size={14} /> 前のカード</button>
+      {!revealed ? (
+        <button
+          onClick={reveal}
+          disabled={submitting}
+          className="w-full mt-4 py-3 rounded-xl text-sm font-bold"
+          style={{ background: "#3A383D", color: "#B7B4B9" }}
+        >
+          意味を見る
+        </button>
+      ) : (
+        <div className="flex gap-3 mt-4">
+          <button onClick={() => rate(FsrsRating.Again)} disabled={submitting} className="flex-1 py-3 rounded-xl text-sm font-bold border disabled:opacity-50" style={{ background: C.redDim, borderColor: C.red, color: C.red }}>
+            覚えてない<span className="block text-[10px] font-medium mt-1">{previews.again}</span>
+          </button>
+          <button onClick={() => rate(FsrsRating.Good)} disabled={submitting} className="flex-1 py-3 rounded-xl text-sm font-bold border disabled:opacity-50" style={{ background: "#30D15822", borderColor: "#30D158", color: "#30D158" }}>
+            覚えた<span className="block text-[10px] font-medium mt-1">{previews.good}</span>
+          </button>
+        </div>
+      )}
+      <div className="flex items-center justify-center gap-4 mt-3">
+        <button onClick={() => go(-1)} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.textMuted }}><ChevronLeft size={14} /> 前のカード</button>
+        {canUndo && <button onClick={undo} className="flex items-center gap-1 text-xs font-medium" style={{ color: C.textMuted }}><RotateCcw size={13} /> 取り消し</button>}
+      </div>
     </div>
   );
 }/* ---------------- Quiz ---------------- */
@@ -1117,6 +1251,7 @@ export default function EikenTangocho() {
   const [errorMsg, setErrorMsg] = useState("");
   const [draftWords, setDraftWords] = useState([]);
   const [savedWords, setSavedWords] = useState([]);
+  const [undoEntry, setUndoEntry] = useState(null);
   const [savedLoaded, setSavedLoaded] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [view, setView] = useState("add");
@@ -1153,9 +1288,11 @@ export default function EikenTangocho() {
 
   const persist = useCallback(async (next) => {
     try {
-      await storage.set(STORAGE_KEY, JSON.stringify(next));
+      const result = await storage.set(STORAGE_KEY, JSON.stringify(next));
+      if (!result) throw new Error("localStorage write failed");
     } catch (e) {
       console.error("保存に失敗:", e);
+      setErrorMsg("保存に失敗したよ。ブラウザの保存領域を確認してね。");
     }
   }, []);
 
@@ -1302,6 +1439,51 @@ export default function EikenTangocho() {
     [persist]
   );
 
+  const registerFlashcardReview = useCallback(
+    (wordId, grade) => {
+      const target = savedWords.find((word) => word.id === wordId);
+      if (!target) return;
+
+      const now = new Date();
+      const scheduled = fsrsScheduler.next(fsrsCardForWord(target), now, grade);
+      const reviewLog = {
+        ...scheduled.log,
+        due: new Date(scheduled.log.due).toISOString(),
+        review: new Date(scheduled.log.review).toISOString(),
+      };
+      const today = todayStr();
+      const dailyAnswerCount = target.dailyDate === today ? target.dailyAnswerCount || 0 : 0;
+      const countsTowardDailyLimit = dailyAnswerCount < DAILY_LIMIT;
+      const updated = {
+        ...target,
+        fsrsCard: serializeFsrsCard(scheduled.card),
+        reviewHistory: [...(target.reviewHistory || []), reviewLog],
+        ...(countsTowardDailyLimit && {
+          wrongCount: (target.wrongCount || 0) + (grade === FsrsRating.Good ? -1 : 1),
+          dailyDate: today,
+          dailyAnswerCount: dailyAnswerCount + 1,
+          lastAnsweredDate: today,
+        }),
+      };
+      const next = savedWords.map((word) => (word.id === wordId ? updated : word));
+
+      setUndoEntry({ wordId, before: captureReviewState(target) });
+      setSavedWords(next);
+      persist(next);
+    },
+    [persist, savedWords]
+  );
+
+  const undoLastReview = useCallback(() => {
+    if (!undoEntry) return;
+    const next = savedWords.map((word) =>
+      word.id === undoEntry.wordId ? restoreReviewState(word, undoEntry.before) : word
+    );
+    setSavedWords(next);
+    persist(next);
+    setUndoEntry(null);
+  }, [persist, savedWords, undoEntry]);
+
   // 穴埋めクイズで生成した問題を単語データにキャッシュ
   const cacheContextQuestion = useCallback(
     async (wordId, data) => {
@@ -1322,6 +1504,20 @@ export default function EikenTangocho() {
     setStatus("idle");
     setErrorMsg("");
   };
+
+  const reviewCounts = useMemo(() => {
+    const now = new Date();
+    const today = now.toDateString();
+    let overdue = 0;
+    let dueToday = 0;
+    for (const word of savedWords) {
+      const due = reviewDueTime(word);
+      if (due === null) continue;
+      if (due < now.getTime()) overdue += 1;
+      else if (new Date(due).toDateString() === today) dueToday += 1;
+    }
+    return { overdue, dueToday };
+  }, [savedWords]);
 
   const visibleWords = savedWords.slice(0, visibleCount);
   const hasMore = savedWords.length > visibleCount;
@@ -1558,7 +1754,15 @@ export default function EikenTangocho() {
 
         {view === "flashcards" && savedWords.length > 0 && (
           <Card className="p-5 mb-6">
-            <Flashcards words={savedWords} onAnswer={registerAnswer} />
+            <Flashcards
+              words={savedWords}
+              onAnswer={registerFlashcardReview}
+              overdueCount={reviewCounts.overdue}
+              todayCount={reviewCounts.dueToday}
+              onUndo={undoLastReview}
+              canUndo={!!undoEntry}
+              undoWordId={undoEntry?.wordId}
+            />
           </Card>
         )}
 
